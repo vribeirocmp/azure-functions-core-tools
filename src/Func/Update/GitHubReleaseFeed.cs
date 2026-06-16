@@ -11,25 +11,26 @@ using Semver;
 namespace Azure.Functions.Cli.Update;
 
 /// <summary>
-/// <see cref="IReleaseFeed"/> backed by the public GitHub releases API. SemVer
-/// classification (stable vs prerelease) is driven by the release tag's
-/// SemVer prerelease label, not GitHub's <c>prerelease</c> boolean, so that
+/// <see cref="IReleaseFeed"/> backed by GitHub releases. Prefers the GitHub CLI
+/// (<c>gh</c>) so requests reuse the user's authentication, falling back to an
+/// unauthenticated HTTP request when <c>gh</c> is unavailable. SemVer
+/// classification (stable vs prerelease) is driven by the release tag's SemVer
+/// prerelease label, not GitHub's <c>prerelease</c> boolean, so that
 /// <c>func update</c> agrees with the existing install scripts.
 /// </summary>
 internal sealed class GitHubReleaseFeed(
+    IGitHubCli gitHubCli,
     IHttpClientFactory httpClientFactory,
-    ILogger<GitHubReleaseFeed> logger,
-    IProcessEnvironment processEnvironment) : IReleaseFeed
+    ILogger<GitHubReleaseFeed> logger) : IReleaseFeed
 {
     /// <summary>Named <see cref="HttpClient"/> identifier; registered alongside this service.</summary>
     internal const string HttpClientName = "github";
 
-    private const string ReleasesPath = "repos/Azure/azure-functions-core-tools/releases?per_page=100";
-    private const string GitHubTokenEnvVar = "GITHUB_TOKEN";
+    private const string ReleasesEndpoint = "repos/Azure/azure-functions-core-tools/releases?per_page=100";
 
+    private readonly IGitHubCli _gitHubCli = gitHubCli ?? throw new ArgumentNullException(nameof(gitHubCli));
     private readonly IHttpClientFactory _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
     private readonly ILogger<GitHubReleaseFeed> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-    private readonly IProcessEnvironment _processEnvironment = processEnvironment ?? throw new ArgumentNullException(nameof(processEnvironment));
 
     public async Task<Release?> GetLatestAsync(bool includePrerelease, CancellationToken cancellationToken)
     {
@@ -52,37 +53,43 @@ internal sealed class GitHubReleaseFeed(
 
     private async Task<IReadOnlyList<Release>> FetchReleasesAsync(CancellationToken cancellationToken)
     {
+        string json = await GetReleasesJsonAsync(cancellationToken);
+        return ParseReleases(json);
+    }
+
+    private async Task<string> GetReleasesJsonAsync(CancellationToken cancellationToken)
+    {
+        string? viaCli = await _gitHubCli.TryGetApiResponseAsync(ReleasesEndpoint, cancellationToken);
+        if (viaCli is not null)
+        {
+            _logger.LogDebug("Listed func releases via the GitHub CLI.");
+            return viaCli;
+        }
+
+        _logger.LogDebug("GitHub CLI unavailable; listing func releases over HTTP.");
+        return await FetchOverHttpAsync(cancellationToken);
+    }
+
+    private async Task<string> FetchOverHttpAsync(CancellationToken cancellationToken)
+    {
         using HttpClient client = _httpClientFactory.CreateClient(HttpClientName);
-        using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesPath);
+        using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesEndpoint);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-
-        string? token = _processEnvironment.Get(GitHubTokenEnvVar);
-        if (!string.IsNullOrEmpty(token))
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        }
 
         using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 
         EnsureSuccessOrThrowGraceful(response);
 
-        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return await response.Content.ReadAsStringAsync(cancellationToken);
+    }
 
-        GitHubRelease[]? raw;
-        try
-        {
-            raw = await JsonSerializer.DeserializeAsync(
-                stream,
-                UpdateJsonContext.Default.GitHubReleaseArray,
-                cancellationToken);
-        }
-        catch (JsonException ex)
-        {
-            throw new GracefulException(
-                "Could not parse the GitHub releases response. The API shape may have changed.",
-                ex);
-        }
+    private IReadOnlyList<Release> ParseReleases(string json)
+    {
+        // A malformed body means GitHub's response shape changed: that's a bug
+        // for us to fix, not something the user can act on, so JsonException is
+        // left to surface unwrapped rather than dressed up as a GracefulException.
+        GitHubRelease[]? raw = JsonSerializer.Deserialize(json, UpdateJsonContext.Default.GitHubReleaseArray);
 
         if (raw is null || raw.Length == 0)
         {
@@ -92,7 +99,7 @@ internal sealed class GitHubReleaseFeed(
         var parsed = new List<Release>(raw.Length);
         foreach (GitHubRelease entry in raw)
         {
-            if (TryParse(entry, out Release? release))
+            if (TryParse(entry, out Release release))
             {
                 parsed.Add(release);
             }
@@ -138,8 +145,7 @@ internal sealed class GitHubReleaseFeed(
         if (response.StatusCode == HttpStatusCode.Forbidden && IsRateLimited(response))
         {
             throw new GracefulException(
-                "GitHub API rate limit reached. Set the GITHUB_TOKEN environment variable "
-                + "to use an authenticated request (raises the limit from 60 to 5000 req/hr).",
+                "GitHub API rate limit reached. Try again in a little while.",
                 isUserError: true);
         }
 

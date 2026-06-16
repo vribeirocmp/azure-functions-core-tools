@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using Azure.Functions.Cli.Common;
 using Azure.Functions.Cli.Update;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -96,39 +97,47 @@ public sealed class GitHubReleaseFeedTests
     }
 
     [Fact]
-    public async Task FetchReleases_GitHubTokenSet_AddsBearerAuthorizationHeader()
+    public async Task GetLatestAsync_GitHubCliAvailable_UsesCliResponseAndSkipsHttp()
     {
-        IProcessEnvironment env = Substitute.For<IProcessEnvironment>();
-        env.Get("GITHUB_TOKEN").Returns("ghp_test-token-123");
+        var handler = new StubHttpMessageHandler((_, _) =>
+            throw new InvalidOperationException("HTTP must not be used when the GitHub CLI succeeds."));
+        GitHubReleaseFeed feed = CreateFeed(handler, new FakeGitHubCli(LoadFixtureString()));
 
-        var handler = new StubHttpMessageHandler(RespondWithFixture());
-        GitHubReleaseFeed feed = CreateFeed(handler, env);
+        Release? latest = await feed.GetLatestAsync(includePrerelease: false, CancellationToken.None);
 
-        await feed.GetLatestAsync(includePrerelease: false, CancellationToken.None);
-
-        Assert.NotNull(handler.LastRequest);
-        Assert.NotNull(handler.LastRequest!.Headers.Authorization);
-        Assert.Equal("Bearer", handler.LastRequest.Headers.Authorization!.Scheme);
-        Assert.Equal("ghp_test-token-123", handler.LastRequest.Headers.Authorization.Parameter);
+        Assert.NotNull(latest);
+        Assert.Equal("5.1.0", latest!.Version.ToString());
+        Assert.Null(handler.LastRequest);
     }
 
     [Fact]
-    public async Task FetchReleases_NoGitHubToken_OmitsAuthorizationHeader()
+    public async Task GetLatestAsync_GitHubCliUnavailable_FallsBackToHttp()
     {
-        IProcessEnvironment env = Substitute.For<IProcessEnvironment>();
-        env.Get("GITHUB_TOKEN").Returns((string?)null);
-
+        var cli = new FakeGitHubCli(response: null);
         var handler = new StubHttpMessageHandler(RespondWithFixture());
-        GitHubReleaseFeed feed = CreateFeed(handler, env);
+        GitHubReleaseFeed feed = CreateFeed(handler, cli);
 
-        await feed.GetLatestAsync(includePrerelease: false, CancellationToken.None);
+        Release? latest = await feed.GetLatestAsync(includePrerelease: false, CancellationToken.None);
 
+        Assert.NotNull(latest);
+        Assert.Equal("5.1.0", latest!.Version.ToString());
+        Assert.Equal(1, cli.CallCount);
         Assert.NotNull(handler.LastRequest);
-        Assert.Null(handler.LastRequest!.Headers.Authorization);
     }
 
     [Fact]
-    public async Task FetchReleases_RateLimited_ThrowsGracefulMentioningGitHubToken()
+    public async Task FetchReleases_MalformedJson_PropagatesJsonException()
+    {
+        // A malformed body is a bug-class failure (the API shape changed), not a
+        // user error, so it must surface unwrapped rather than as a GracefulException.
+        GitHubReleaseFeed feed = CreateFeed(out _, RespondWithFixture(), cliResponse: "{ not valid json");
+
+        await Assert.ThrowsAsync<JsonException>(
+            () => feed.GetLatestAsync(includePrerelease: false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task FetchReleases_HttpFallbackRateLimited_ThrowsGracefulUserError()
     {
         var handler = new StubHttpMessageHandler((_, _) =>
         {
@@ -140,12 +149,13 @@ public sealed class GitHubReleaseFeedTests
             return response;
         });
 
-        GitHubReleaseFeed feed = CreateFeed(handler, Substitute.For<IProcessEnvironment>());
+        GitHubReleaseFeed feed = CreateFeed(handler, new FakeGitHubCli(response: null));
 
         GracefulException ex = await Assert.ThrowsAsync<GracefulException>(
             () => feed.GetLatestAsync(includePrerelease: false, CancellationToken.None));
 
-        Assert.Contains("GITHUB_TOKEN", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("rate limit", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GITHUB_TOKEN", ex.Message, StringComparison.Ordinal);
         Assert.True(ex.IsUserError);
     }
 
@@ -155,7 +165,7 @@ public sealed class GitHubReleaseFeedTests
         var handler = new StubHttpMessageHandler((_, _) =>
             new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
 
-        GitHubReleaseFeed feed = CreateFeed(handler, Substitute.For<IProcessEnvironment>());
+        GitHubReleaseFeed feed = CreateFeed(handler, new FakeGitHubCli(response: null));
 
         GracefulException ex = await Assert.ThrowsAsync<GracefulException>(
             () => feed.GetLatestAsync(includePrerelease: false, CancellationToken.None));
@@ -167,12 +177,12 @@ public sealed class GitHubReleaseFeedTests
     public async Task GetLatestAsync_PreCancelledToken_ThrowsOperationCanceled()
     {
         var handler = new StubHttpMessageHandler(RespondWithFixture());
-        GitHubReleaseFeed feed = CreateFeed(handler, Substitute.For<IProcessEnvironment>());
+        GitHubReleaseFeed feed = CreateFeed(handler, new FakeGitHubCli(response: null));
 
         using var cts = new CancellationTokenSource();
         await cts.CancelAsync();
 
-        await Assert.ThrowsAsync<TaskCanceledException>(
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => feed.GetLatestAsync(includePrerelease: false, cts.Token));
     }
 
@@ -197,13 +207,15 @@ public sealed class GitHubReleaseFeedTests
         return ms.ToArray();
     }
 
-    private static GitHubReleaseFeed CreateFeed(out StubHttpMessageHandler handler, Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> responder)
+    private static string LoadFixtureString() => Encoding.UTF8.GetString(LoadFixture());
+
+    private static GitHubReleaseFeed CreateFeed(out StubHttpMessageHandler handler, Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> responder, string? cliResponse = null)
     {
         handler = new StubHttpMessageHandler(responder);
-        return CreateFeed(handler, Substitute.For<IProcessEnvironment>());
+        return CreateFeed(handler, new FakeGitHubCli(cliResponse));
     }
 
-    private static GitHubReleaseFeed CreateFeed(StubHttpMessageHandler handler, IProcessEnvironment env)
+    private static GitHubReleaseFeed CreateFeed(StubHttpMessageHandler handler, IGitHubCli gitHubCli)
     {
         IHttpClientFactory factory = Substitute.For<IHttpClientFactory>();
         factory.CreateClient(GitHubReleaseFeed.HttpClientName).Returns(_ => new HttpClient(handler, disposeHandler: false)
@@ -211,6 +223,6 @@ public sealed class GitHubReleaseFeedTests
             BaseAddress = new Uri("https://api.github.com/"),
         });
 
-        return new GitHubReleaseFeed(factory, NullLogger<GitHubReleaseFeed>.Instance, env);
+        return new GitHubReleaseFeed(gitHubCli, factory, NullLogger<GitHubReleaseFeed>.Instance);
     }
 }
