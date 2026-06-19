@@ -73,9 +73,12 @@ public sealed class GitHubReleaseFeedTests
     }
 
     [Fact]
-    public async Task GetVersionAsync_ExactMatch_ReturnsRelease()
+    public async Task GetVersionAsync_V5Tag_FetchedViaGitHubCli_ReturnsRelease()
     {
-        GitHubReleaseFeed feed = CreateFeed(out _, RespondWithFixture());
+        var cli = new FakeGitHubCli(SingleReleaseJson("v5.0.0-preview.1", prerelease: true));
+        var handler = new StubHttpMessageHandler((_, _) =>
+            throw new InvalidOperationException("HTTP must not be used when the GitHub CLI succeeds."));
+        GitHubReleaseFeed feed = CreateFeed(handler, cli);
         var target = SemVersion.Parse("5.0.0-preview.1", SemVersionStyles.Strict);
 
         Release? result = await feed.GetVersionAsync(target, CancellationToken.None);
@@ -83,17 +86,75 @@ public sealed class GitHubReleaseFeedTests
         Assert.NotNull(result);
         Assert.Equal("v5.0.0-preview.1", result!.TagName);
         Assert.True(result.IsPrerelease);
+        Assert.Equal("repos/Azure/azure-functions-core-tools/releases/tags/v5.0.0-preview.1", cli.LastEndpoint);
+        Assert.Null(handler.LastRequest);
     }
 
     [Fact]
-    public async Task GetVersionAsync_NoMatch_ReturnsNull()
+    public async Task GetVersionAsync_NonV5Major_ReturnsNullWithoutQuerying()
     {
-        GitHubReleaseFeed feed = CreateFeed(out _, RespondWithFixture());
-        var target = SemVersion.Parse("99.0.0", SemVersionStyles.Strict);
+        var cli = new FakeGitHubCli(LoadFixtureString());
+        var handler = new StubHttpMessageHandler((_, _) =>
+            throw new InvalidOperationException("A non-v5 version must short-circuit before any network call."));
+        GitHubReleaseFeed feed = CreateFeed(handler, cli);
+        var target = SemVersion.Parse("4.9.0", SemVersionStyles.Strict);
 
         Release? result = await feed.GetVersionAsync(target, CancellationToken.None);
 
         Assert.Null(result);
+        Assert.Equal(0, cli.CallCount);
+        Assert.Null(handler.LastRequest);
+    }
+
+    [Fact]
+    public async Task GetVersionAsync_V5TagMissing_FallsBackToHttpThenReturnsNull()
+    {
+        // A 404 from the tag endpoint is the expected "no such version" signal and
+        // must resolve to null, not a GracefulException.
+        var cli = new FakeGitHubCli(response: null);
+        var handler = new StubHttpMessageHandler(RespondWithStatus(HttpStatusCode.NotFound));
+        GitHubReleaseFeed feed = CreateFeed(handler, cli);
+        var target = SemVersion.Parse("5.9.9", SemVersionStyles.Strict);
+
+        Release? result = await feed.GetVersionAsync(target, CancellationToken.None);
+
+        Assert.Null(result);
+        Assert.Equal(1, cli.CallCount);
+        Assert.NotNull(handler.LastRequest);
+        Assert.Contains("releases/tags/v5.9.9", handler.LastRequest!.RequestUri!.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_StableChannel_NoV5Stable_ReturnsNullIgnoringV4()
+    {
+        // During the v5 preview there's no stable v5 yet. The stable channel must
+        // report "nothing to update to" rather than offering a v4 release.
+        string json = ListJson(
+            SingleReleaseJson("v5.0.0-preview.1", prerelease: true),
+            SingleReleaseJson("v4.12.0", prerelease: false));
+        GitHubReleaseFeed feed = CreateFeed(
+            new StubHttpMessageHandler((_, _) => throw new InvalidOperationException("HTTP must not be used.")),
+            new FakeGitHubCli(json));
+
+        Release? latest = await feed.GetLatestAsync(includePrerelease: false, CancellationToken.None);
+
+        Assert.Null(latest);
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_PrereleaseChannel_PrefersV5PrereleaseOverV4Stable()
+    {
+        string json = ListJson(
+            SingleReleaseJson("v5.0.0-preview.1", prerelease: true),
+            SingleReleaseJson("v4.12.0", prerelease: false));
+        GitHubReleaseFeed feed = CreateFeed(
+            new StubHttpMessageHandler((_, _) => throw new InvalidOperationException("HTTP must not be used.")),
+            new FakeGitHubCli(json));
+
+        Release? latest = await feed.GetLatestAsync(includePrerelease: true, CancellationToken.None);
+
+        Assert.NotNull(latest);
+        Assert.Equal("5.0.0-preview.1", latest!.Version.ToString());
     }
 
     [Fact]
@@ -197,6 +258,14 @@ public sealed class GitHubReleaseFeedTests
             },
         };
     }
+
+    private static Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> RespondWithStatus(HttpStatusCode status) =>
+        (_, _) => new HttpResponseMessage(status);
+
+    private static string ListJson(params string[] releases) => "[" + string.Join(",", releases) + "]";
+
+    private static string SingleReleaseJson(string tag, bool prerelease) =>
+        $$"""{ "tag_name": "{{tag}}", "prerelease": {{(prerelease ? "true" : "false")}}, "assets": [] }""";
 
     private static byte[] LoadFixture()
     {

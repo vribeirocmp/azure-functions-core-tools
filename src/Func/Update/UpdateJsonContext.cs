@@ -12,4 +12,5 @@ namespace Azure.Functions.Cli.Update;
 /// </summary>
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(GitHubRelease[]))]
+[JsonSerializable(typeof(GitHubRelease))]
 internal sealed partial class UpdateJsonContext : JsonSerializerContext;

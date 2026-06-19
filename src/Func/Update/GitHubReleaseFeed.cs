@@ -26,7 +26,11 @@ internal sealed class GitHubReleaseFeed(
     /// <summary>Named <see cref="HttpClient"/> identifier; registered alongside this service.</summary>
     internal const string HttpClientName = "github";
 
-    private const string ReleasesEndpoint = "repos/Azure/azure-functions-core-tools/releases?per_page=100";
+    /// <summary>The func CLI only updates within its own major version line.</summary>
+    private const int SupportedMajor = 5;
+
+    private const string RepoReleasesPath = "repos/Azure/azure-functions-core-tools/releases";
+    private const string ReleasesEndpoint = RepoReleasesPath + "?per_page=100";
 
     private readonly IGitHubCli _gitHubCli = gitHubCli ?? throw new ArgumentNullException(nameof(gitHubCli));
     private readonly IHttpClientFactory _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
@@ -37,7 +41,7 @@ internal sealed class GitHubReleaseFeed(
         IReadOnlyList<Release> releases = await FetchReleasesAsync(cancellationToken);
 
         return releases
-            .Where(r => includePrerelease || !r.IsPrerelease)
+            .Where(r => r.Version.Major == SupportedMajor && (includePrerelease || !r.IsPrerelease))
             .OrderByDescending(r => r.Version, SemVersion.PrecedenceComparer)
             .FirstOrDefault();
     }
@@ -46,9 +50,15 @@ internal sealed class GitHubReleaseFeed(
     {
         ArgumentNullException.ThrowIfNull(version);
 
-        IReadOnlyList<Release> releases = await FetchReleasesAsync(cancellationToken);
+        // A request for any other major can't match a func CLI release, so it
+        // short-circuits without a network call.
+        if (version.Major != SupportedMajor)
+        {
+            return null;
+        }
 
-        return releases.FirstOrDefault(r => SemVersion.PrecedenceComparer.Equals(r.Version, version));
+        string? json = await GetReleaseByTagJsonAsync(version, cancellationToken);
+        return json is null ? null : ParseSingleRelease(json);
     }
 
     private async Task<IReadOnlyList<Release>> FetchReleasesAsync(CancellationToken cancellationToken)
@@ -73,15 +83,57 @@ internal sealed class GitHubReleaseFeed(
     private async Task<string> FetchOverHttpAsync(CancellationToken cancellationToken)
     {
         using HttpClient client = _httpClientFactory.CreateClient(HttpClientName);
-        using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesEndpoint);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+        using HttpRequestMessage request = CreateRequest(ReleasesEndpoint);
 
         using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 
         EnsureSuccessOrThrowGraceful(response);
 
         return await response.Content.ReadAsStringAsync(cancellationToken);
+    }
+
+    private async Task<string?> GetReleaseByTagJsonAsync(SemVersion version, CancellationToken cancellationToken)
+    {
+        // v5 release tags are always 'v'-prefixed, so the tag is reconstructed
+        // straight from the version rather than paging the full release list.
+        string endpoint = $"{RepoReleasesPath}/tags/v{version}";
+
+        string? viaCli = await _gitHubCli.TryGetApiResponseAsync(endpoint, cancellationToken);
+        if (viaCli is not null)
+        {
+            _logger.LogDebug("Fetched func release {Version} via the GitHub CLI.", version);
+            return viaCli;
+        }
+
+        _logger.LogDebug("GitHub CLI unavailable or release missing; fetching {Version} over HTTP.", version);
+        return await FetchTagOverHttpAsync(endpoint, cancellationToken);
+    }
+
+    private async Task<string?> FetchTagOverHttpAsync(string endpoint, CancellationToken cancellationToken)
+    {
+        using HttpClient client = _httpClientFactory.CreateClient(HttpClientName);
+        using HttpRequestMessage request = CreateRequest(endpoint);
+
+        using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+        // A missing tag is the expected "no such version" outcome, unlike the
+        // list endpoint where a 404 means the API moved.
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        EnsureSuccessOrThrowGraceful(response);
+
+        return await response.Content.ReadAsStringAsync(cancellationToken);
+    }
+
+    private static HttpRequestMessage CreateRequest(string endpoint)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+        return request;
     }
 
     private IReadOnlyList<Release> ParseReleases(string json)
@@ -106,6 +158,12 @@ internal sealed class GitHubReleaseFeed(
         }
 
         return parsed;
+    }
+
+    private Release? ParseSingleRelease(string json)
+    {
+        GitHubRelease? raw = JsonSerializer.Deserialize(json, UpdateJsonContext.Default.GitHubRelease);
+        return raw is not null && TryParse(raw, out Release release) ? release : null;
     }
 
     private bool TryParse(GitHubRelease entry, out Release release)
